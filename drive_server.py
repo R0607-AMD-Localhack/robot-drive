@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """HTTP front for the agentic-robot daemon. No model. Run this on the Jetson.
 
+OpenCV on the robot finds the cup box. The laptop only confirms the crop.
+
 GET  /frame                         stereo JPEG
+GET  /look                          left eye, box, and crop
 POST /drive  {left, right, seconds} pulse, then stop
 POST /stop
 POST /grab                          runs CLAW_CLOSE_CMD
 """
 
+import base64
 import json
 import os
 import subprocess
@@ -20,6 +24,9 @@ HOST = os.environ.get("ROBOT_DRIVE_HOST", "0.0.0.0")
 PORT = int(os.environ.get("ROBOT_DRIVE_PORT", "8081"))
 MAX_PULSE = 1.0
 LOCK = threading.Lock()
+HSV_LO = (0, 0, 170)
+HSV_HI = (180, 60, 255)
+MIN_AREA = 0.02
 
 
 def run(args, timeout=20):
@@ -48,6 +55,72 @@ def capture_bytes():
     if not jpeg.is_file():
         raise RuntimeError(f"capture did not write {path}")
     return jpeg.read_bytes()
+
+
+def left_eye(image):
+    height, width = image.shape[:2]
+    if width >= height * 2:
+        return image[:, : width // 2]
+    return image
+
+
+def find_box(eye):
+    import cv2
+
+    hsv = cv2.cvtColor(eye, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, HSV_LO, HSV_HI)
+    mask[: eye.shape[0] // 3, :] = 0
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    contour = max(contours, key=cv2.contourArea)
+    if cv2.contourArea(contour) < MIN_AREA * eye.shape[0] * eye.shape[1]:
+        return None
+    return cv2.boundingRect(contour)
+
+
+def crop_box(eye, box, margin=12):
+    x, y, w, h = box
+    height, width = eye.shape[:2]
+    x0 = max(0, x - margin)
+    y0 = max(0, y - margin)
+    x1 = min(width, x + w + margin)
+    y1 = min(height, y + h + margin)
+    return eye[y0:y1, x0:x1]
+
+
+def encode_jpeg(image):
+    import cv2
+
+    ok, encoded = cv2.imencode(".jpg", image)
+    if not ok:
+        raise RuntimeError("could not encode the eye")
+    return base64.b64encode(encoded.tobytes()).decode()
+
+
+def detect(jpeg):
+    import cv2
+    import numpy as np
+
+    image = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        raise RuntimeError("frame was not a jpeg")
+    eye = left_eye(image)
+    box = find_box(eye)
+    view = eye.copy()
+    crop = None
+    if box is not None:
+        x, y, w, h = box
+        cv2.rectangle(view, (x, y), (x + w, y + h), (0, 220, 0), 2)
+        cv2.circle(view, (x + w // 2, y + h // 2), 4, (0, 220, 0), -1)
+        crop = encode_jpeg(crop_box(eye, box))
+    return {
+        "width": int(eye.shape[1]),
+        "height": int(eye.shape[0]),
+        "box": [int(v) for v in box] if box is not None else None,
+        "frame": encode_jpeg(view),
+        "crop": crop,
+    }
 
 
 def pulse(left, right, seconds):
@@ -93,6 +166,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
+                return
+            if path == "/look":
+                with LOCK:
+                    jpeg = capture_bytes()
+                self._json(200, detect(jpeg))
                 return
             if path in ("/", "/health"):
                 self._json(200, {"ok": True})
