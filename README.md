@@ -53,3 +53,30 @@ Malformed JSON returns 400, an unsupported content type returns 415, and missing
 ## First hardware check
 
 Lift the tracks and position the arm and gripper clear of their travel limits. Check health, then pulse one axis at a time at low power with the other three fields set to zero. Confirm the port and polarity against the table. Let one pulse expire, then repeat with an explicit stop. Keep the motor power cutoff within reach during this check.
+
+## Python capture server
+
+HTTP API for the tracked robot. This process runs on the Jetson, next to the `agentic-robot` daemon. It captures a frame, pulses the two tracks, stops, and closes the claw. It does not run a model.
+
+The daemon already serves a dashboard on port 8080. This server uses port 8081.
+
+```bash
+# daemon first, on the Jetson
+agentic-robot daemon
+
+# then this API
+CLAW_CLOSE_CMD='the command Mischa already uses' python3 drive_server.py
+```
+
+`CLAW_CLOSE_CMD` is the existing claw close. If it is unset, `POST /grab` refuses. The laptop cannot send a shell command.
+
+| Call | Body | What it does |
+| --- | --- | --- |
+| `GET /frame` | | Stereo JPEG from `agentic-robot capture` |
+| `POST /drive` | `{"left": 0.6, "right": 0.6, "seconds": 0.6}` | Pulse, then `stop`. `seconds` is capped at 1 |
+| `POST /stop` | | `agentic-robot stop` |
+| `POST /grab` | | Runs `CLAW_CLOSE_CMD` |
+
+Speeds with absolute value under `0.5` are sent as stop. That matches the daemon dead zone on this robot. `AGENTIC_ROBOT` overrides the binary path. `ROBOT_DRIVE_PORT` overrides 8081.
+
+AMD-VLA on the laptop is the only client. It crops the left eye and decides the speeds.
