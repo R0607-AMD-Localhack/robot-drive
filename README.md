@@ -114,3 +114,81 @@ Left half of the 1280×480 stereo frame → HSV → keep bright, low-saturation 
 ### Safety
 
 Every pulse ends in a motor API `/stop`. If this server or the laptop dies mid-pulse, the motor API ramps to zero within 500 ms on its own. Motor API errors return 503. Ctrl+C on the server stops all four motors. Keep the dashboard STOP on a screen and a hand on the hardware stop.
+
+## Real robot test
+
+Run the stages in order. Each one checks one layer, so a failure points at that layer: motor board, Rust API, the 8081 server, vision, then the model loop.
+
+### 0. Set up the Jetson (once)
+
+```bash
+cd ~/agentic-robot && git pull && cargo build --release --features camera   # cameras only, no motors
+cd ~/robot-drive  && git pull && cargo build --locked --release --features pca9685
+python3 -c "import cv2, numpy; print(cv2.__version__)"                    # if this fails: sudo apt install python3-opencv
+ls -l /dev/i2c-1                                                          # your user needs read/write access
+```
+
+If the daemon is already running as a `hardware` build, stop it first, or it will hold the motor board.
+
+### 1. Start the three processes
+
+Use three terminals or tmux panes.
+
+```bash
+~/agentic-robot/target/release/agentic-robot daemon           # :8080
+~/robot-drive/target/release/robot-drive                      # 127.0.0.1:8000, motors
+cd ~/robot-drive && python3 drive_server.py                   # :8081
+```
+
+The last one should print `motor API http://127.0.0.1:8000/api/v1: ready`.
+
+### 2. Motors, with the tracks lifted (on the Jetson)
+
+Talk to the Rust API directly, so `drive_server.py` is not involved yet. Each command lasts 0.5 s, so `pulse` repeats it for about 1 s and then stops.
+
+```bash
+M=http://127.0.0.1:8000/api/v1
+pulse() { for i in $(seq 10); do curl -s -o /dev/null -H 'Content-Type: application/json' -d "$1" $M/drive; sleep 0.1; done; curl -s -X POST $M/stop; echo; }
+pulse '{"left":0.6,"right":0,"arm":0,"gripper":0}'     # left track forward
+pulse '{"left":0,"right":0.6,"arm":0,"gripper":0}'     # right track forward
+pulse '{"left":0,"right":0,"arm":0,"gripper":0.6}'     # claw closes
+pulse '{"left":0,"right":0,"arm":0,"gripper":-0.6}'    # claw opens
+```
+
+Check each axis against the port table at the top. If one runs backwards, restart the Rust server with `--factors` (for example `--factors=1,1,1,-1` reverses the gripper). Keep a hand on the hardware stop.
+
+### 3. The 8081 API from the laptop
+
+```bash
+R=http://<jetson-ip>:8081
+curl $R/health                                                     # {"motors":{"status":"ready"},...}
+curl -H 'Content-Type: application/json' -d '{"left":0.6,"right":0.6,"seconds":0.6}' $R/drive
+curl -X POST $R/stop
+curl -X POST $R/grab ; curl -X POST $R/open
+```
+
+Tune the claw here. Restart `drive_server.py` with, for example, `GRIP_SECONDS=0.8 GRIP_POWER=0.5` until it closes firmly on a cup without stalling for long. Check that it stays shut after the power drops.
+
+### 4. Camera and cup detection
+
+1. Open `http://<jetson-ip>:8081/` for the stage page.
+2. On an empty lane, run `curl -X POST $R/floor`.
+3. Put the cup about 1 m away, run `curl $R/look | head -c 300`, and check the green box on the page. If the box lands on the wrong thing, adjust `VAL_MIN`, `SAT_MAX` or `TOP_CUT`.
+
+### 5. Reach calibration (laptop, robot on the floor)
+
+Start Lemonade with Gemma, then put the cup where the claw can just reach it.
+
+```bash
+cd AMD-VLA
+ROBOT=$R python3 grab_cup.py --reach
+export NEAR_H=… NEAR_BOTTOM=…               # the two values it prints
+```
+
+### 6. Full run
+
+```bash
+ROBOT=$R python3 grab_cup.py "Grab the cup."
+```
+
+Start with the cup a little left of center, about 1 m away. Keep a hand on the hardware stop and the stage page's STOP on screen. Each step prints a log line on the laptop and on the page. If the run ends with "Stopped after 20 looks", look at `last_eye.jpg` to see what the robot saw last.
