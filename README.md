@@ -217,3 +217,33 @@ ROBOT=$R python3 grab_cup.py "Grab the cup."
 ```
 
 Start with the cup a little left of center, about 1 m away. Keep a hand on the hardware stop and the stage page's STOP on screen. Each step prints a log line on the laptop and on the page. If the run ends with "Stopped after 20 looks", look at `last_eye.jpg` to see what the robot saw last.
+
+## Demo run with `drive_server.py` on the laptop
+
+`drive_server.py` does not have to run on the Jetson. With the robot API bound to the network (`--bind 0.0.0.0:8000`), the laptop can run it and reach the motors and cameras over Wi-Fi:
+
+```bash
+ROBOT_API=http://<jetson-ip>:8000/api/v1 HOST=127.0.0.1 python3 drive_server.py
+```
+
+The whole chain then runs from the laptop: robot camera → `drive_server.py` → OpenCV box. The stage page and STOP are at `http://127.0.0.1:8081/`.
+
+### Pick the scene first
+
+Do not run on a cluttered table. The detector keeps the biggest bright, low-saturation blob in the bottom two-thirds of the image, so on a table it boxes a bright wall, a laptop lid or the edge of a clear sign instead of the cup. The vision model rejects those crops, so the robot only turns and searches. The cup needs a darker, empty floor.
+
+### What the run needs
+
+1. **The robot on the floor**, with about 1.5 m of empty lane in front of it and no cup there yet.
+2. **Lemonade with Gemma loaded** on the HX 370. Either point `grab_cup.py` on the laptop at it with `LEMONADE=http://<hx370-ip>:13305/api/v1`, or run `grab_cup.py` on the HX 370 with `ROBOT=http://<laptop-ip>:8081`. For the second option, start `drive_server.py` with `HOST=0.0.0.0` so the HX 370 can reach it.
+3. **Someone at the robot** with a hand on the hardware stop, and the STOP page open on the laptop.
+
+### Order
+
+Check the camera with `GET /look` before each step that moves the robot.
+
+1. `POST /floor` on the empty lane, so floor glare is ignored.
+2. Place the cup about 1 m ahead and a little left. Check that `/look` puts the box on it.
+3. Place the cup right in front of the claw, and run `grab_cup.py --reach` to set `NEAR_H` and `NEAR_BOTTOM`.
+4. Send one test pulse at 0.6 for 0.6 s, to see how far one pulse moves the robot on the floor.
+5. The full run: `grab_cup.py "Grab the cup."`
