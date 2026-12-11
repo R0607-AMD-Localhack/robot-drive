@@ -56,16 +56,22 @@ Lift the tracks and position the arm and gripper clear of their travel limits. C
 
 ## Python cup server (`drive_server.py`)
 
-Robot driving API for the cup run. Runs on the Jetson, next to the [agentic-robot](https://github.com/mischa-robots/agentic-robot) daemon. The brain is [AMD-VLA](https://github.com/R0607-AMD-Localhack/AMD-VLA) on the laptop: it calls `/look`, asks a local vision model whether the crop is a cup, and posts short pulses to `/drive`.
+Camera and cup API for the cup run. Runs on the Jetson, next to the [agentic-robot](https://github.com/mischa-robots/agentic-robot) daemon (cameras only) and the Rust motor API above (all four motors). The brain is [AMD-VLA](https://github.com/R0607-AMD-Localhack/AMD-VLA) on the laptop: it calls `/look`, asks a local vision model whether the crop is a cup, and posts short pulses to `/drive`.
 
-The Jetson does not run a model, and the laptop never talks to I2C or sends a shell command.
+The Jetson does not run a model. The laptop only reaches port 8081: the motor API stays on `127.0.0.1:8000`, and this server clamps every pulse before it forwards it.
 
 ### Run
 
+Only one process may own the PCA9685, so build the daemon without its motors and give them to the Rust API.
+
 ```bash
-agentic-robot daemon            # cameras, motors, watchdog, dashboard on :8080
-CLAW_CLOSE_CMD='…' python3 drive_server.py   # this API on :8081
+# agentic-robot, built with: cargo build --release --features camera
+agentic-robot daemon                                    # cameras, dashboard on :8080
+cargo run --locked --release --features pca9685         # motors on 127.0.0.1:8000
+python3 drive_server.py                                 # this API on :8081
 ```
+
+`GET /health` on 8081 passes through the motor API's health, and the server prints it at start.
 
 Needs Python 3.7+ and the OpenCV Python bindings already on the Jetson (`python3 -c "import cv2"`). If they are missing: `sudo apt install python3-opencv`. Nothing else.
 
@@ -79,10 +85,11 @@ Open `http://<jetson>:8081/` for the stage page: the left eye with the box drawn
 | GET | `/frame` | The stereo JPEG as captured. |
 | GET | `/eye.jpg` | The last annotated eye. |
 | GET | `/status` | Last look, last command, last laptop log line. |
-| POST | `/drive` | `{"left", "right", "seconds"}`. Speeds under `DEAD_ZONE` (0.5) become stop, speeds are capped at `MAX_SPEED` (0.8), seconds at `MAX_PULSE` (1.0). Pulses, then always stops. |
-| POST | `/stop` | Stops the tracks and cuts a running pulse short. |
-| POST | `/grab` | Stops the tracks, then runs `CLAW_CLOSE_CMD` once. Refuses with 403 if it is not set. |
-| POST | `/open` | Runs `CLAW_OPEN_CMD` once. |
+| GET | `/health` | The motor API's `/api/v1/health`, or 503 if it cannot be reached. |
+| POST | `/drive` | `{"left", "right", "seconds"}`. Speeds under `DEAD_ZONE` (0.5) become stop, speeds are capped at `MAX_SPEED` (0.8), seconds at `MAX_PULSE` (1.0). Re-sends the target to the motor API every `RESEND` (0.1 s), because each motor command lasts 500 ms, then always stops. Returns the seconds actually driven. |
+| POST | `/stop` | Smooth stop on all four motors. Cuts a running pulse short. |
+| POST | `/grab` | Cuts a running pulse short, then closes the gripper (M3, positive power) at `GRIP_POWER` for `GRIP_SECONDS`, then stops. |
+| POST | `/open` | Opens the gripper the same way, with negative power. |
 | POST | `/floor` | On an empty lane: saves the eye's bright pixels so later looks ignore them. `DELETE /floor` forgets it. |
 | POST | `/log` | `{"text", "cup", "horizontal", "distance"}` from the laptop. Shown on the page and forwarded to `agentic-robot log`. |
 
@@ -97,11 +104,13 @@ Left half of the 1280×480 stereo frame → HSV → keep bright, low-saturation 
 | `PORT` / `HOST` | `8081` / `0.0.0.0` | |
 | `AGENTIC_ROBOT` | `agentic-robot` | Path to the CLI, e.g. `/home/jetson/agentic-robot/target/release/agentic-robot`. |
 | `EYE` | `left` | `right` keeps the other half. |
-| `CLAW_CLOSE_CMD` / `CLAW_OPEN_CMD` | empty | Shell commands that close/open the claw. Set only on the Jetson. |
+| `MOTOR_API` | `http://127.0.0.1:8000/api/v1` | The Rust motor API. |
+| `RESEND` | `0.1` | Seconds between repeats of a held motor target. Keep it well under 0.5. |
+| `GRIP_POWER`, `GRIP_SECONDS` | `0.6`, `1.2` | The API has no end-stop feedback, so the gripper runs for a fixed time. Tune on the robot. |
 | `MAX_SPEED`, `DEAD_ZONE`, `MAX_PULSE` | `0.8`, `0.5`, `1.0` | |
 | `VAL_MIN`, `SAT_MAX`, `TOP_CUT`, `MIN_AREA`, `MAX_AREA` | `170`, `60`, `0.333`, `0.003`, `0.6` | Tune if the box grabs the wrong thing. |
 | `FLOOR_PATH`, `FLOOR_GROW` | `./floor_mask.png`, `15` | |
 
 ### Safety
 
-Every pulse ends in `agentic-robot stop`. The daemon's 5 s watchdog still applies. Ctrl+C on the server stops the tracks. Keep the dashboard STOP on a screen and a hand on the hardware stop.
+Every pulse ends in a motor API `/stop`. If this server or the laptop dies mid-pulse, the motor API ramps to zero within 500 ms on its own. Motor API errors return 503. Ctrl+C on the server stops all four motors. Keep the dashboard STOP on a screen and a hand on the hardware stop.

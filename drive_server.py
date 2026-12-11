@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""robot-drive: the body API for the cup run. Runs on the Jetson, beside the agentic-robot daemon.
+"""robot-drive: the body API for the cup run. Runs on the Jetson.
 
 The Jetson does not run a model. It captures the stereo frame through `agentic-robot capture`,
-keeps the left eye, finds the bright low-saturation blob with OpenCV (the paper cup), and drives
-the two tracks with short clamped pulses through `agentic-robot drive` / `agentic-robot stop`.
+keeps the left eye, and finds the bright low-saturation blob with OpenCV (the paper cup).
+The motors belong to the Rust robot-drive API (`cargo run --release --features pca9685`,
+127.0.0.1:8000). This server sends it short clamped pulses, re-sent every RESEND seconds
+because each Rust command lasts only 500 ms, and always ends with its /stop.
 
     python3 drive_server.py            # listens on 0.0.0.0:8081, daemon dashboard stays on 8080
 
@@ -13,15 +15,16 @@ Endpoints
     GET  /look         JSON {box, width, height, crop, frame, area, ...} for the left eye
     GET  /eye.jpg      the last annotated eye from /look
     GET  /status       JSON of the last look, command and laptop log line
+    GET  /health       the motor API's health, passed through
     POST /drive        {"left", "right", "seconds"} one pulse, then stop
-    POST /stop         stop the tracks (also cuts a running pulse short)
-    POST /grab         stop the tracks, then run CLAW_CLOSE_CMD once
-    POST /open         run CLAW_OPEN_CMD once
+    POST /stop         stop all four motors (also cuts a running pulse short)
+    POST /grab         stop the tracks, then close the gripper for GRIP_SECONDS
+    POST /open         open the gripper for GRIP_SECONDS
     POST /floor        save the empty-lane eye; its bright pixels are ignored afterwards
     DELETE /floor      forget the saved floor
     POST /log          {"text": "...", ...} the laptop's log line, shown here and on the daemon dashboard
 
-The laptop can never send a shell command: the claw commands come only from this machine's env.
+The laptop only reaches this server. The motor API stays on localhost.
 """
 
 import base64
@@ -32,6 +35,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cv2
@@ -51,10 +56,15 @@ HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8081"))
 AGENTIC_ROBOT = shlex.split(os.environ.get("AGENTIC_ROBOT", "agentic-robot"))
 EYE = os.environ.get("EYE", "left").lower()  # which half of the stereo JPEG to keep
+MOTOR_API = os.environ.get("MOTOR_API", "http://127.0.0.1:8000/api/v1").rstrip("/")
 
 DEAD_ZONE = env_float("DEAD_ZONE", 0.5)  # |speed| below this is stop: a slow stall burns a motor
 MAX_SPEED = env_float("MAX_SPEED", 0.8)
 MAX_PULSE = env_float("MAX_PULSE", 1.0)  # seconds
+RESEND = env_float("RESEND", 0.1)  # seconds between repeats; each motor API command lasts 500 ms
+
+GRIP_POWER = env_float("GRIP_POWER", 0.6)  # positive gripper power closes (M3)
+GRIP_SECONDS = env_float("GRIP_SECONDS", 1.2)  # no end-stop feedback: close for a fixed time
 
 SAT_MAX = int(env_float("SAT_MAX", 60))  # cup = low saturation ...
 VAL_MIN = int(env_float("VAL_MIN", 170))  # ... and bright
@@ -63,10 +73,6 @@ MIN_AREA = env_float("MIN_AREA", 0.003)  # below 0.3% of the eye: no cup (a 9 cm
 MAX_AREA = env_float("MAX_AREA", 0.6)  # bigger than this: glare or a wall, not a cup
 CROP_PAD = env_float("CROP_PAD", 0.15)
 FLOOR_GROW = int(env_float("FLOOR_GROW", 15))  # px to grow the saved floor highlights
-
-CLAW_CLOSE_CMD = os.environ.get("CLAW_CLOSE_CMD", "").strip()
-CLAW_OPEN_CMD = os.environ.get("CLAW_OPEN_CMD", "").strip()
-CLAW_TIMEOUT = env_float("CLAW_TIMEOUT", 15)
 
 FLOOR_PATH = os.environ.get("FLOOR_PATH", os.path.join(HERE, "floor_mask.png"))
 
@@ -119,8 +125,31 @@ def set_command(text):
         state["command"] = {"text": text, "time": time.time()}
 
 
+# --- motor API (Rust robot-drive) ------------------------------------------------------------
+
+
+class MotorError(RuntimeError):
+    """The motor API refused a command or could not be reached. Reported as 503."""
+
+
+def motor(method, path, payload=None, timeout=3):
+    """Call the Rust motor API. Returns its JSON; raises RuntimeError on any non-2xx answer."""
+    data = None if payload is None else json.dumps(payload).encode()
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(MOTOR_API + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            return json.loads(res.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode(errors="replace")[:300]
+        raise MotorError(f"motor API {method} {path}: HTTP {exc.code} {detail}") from exc
+    except (urllib.error.URLError, OSError) as exc:
+        raise MotorError(f"motor API unreachable at {MOTOR_API}: {getattr(exc, 'reason', exc)}") from exc
+
+
 def stop_tracks():
-    robot_cli("stop")
+    """Smooth stop on all four axes."""
+    motor("POST", "/stop")
     set_command("stop")
 
 
@@ -131,35 +160,49 @@ def clamp_speed(v):
     return max(-MAX_SPEED, min(MAX_SPEED, v))
 
 
+def hold(left, right, gripper, seconds, label):
+    """Hold one full motor target for `seconds`, then stop. /stop cuts it short.
+    Returns the seconds it actually held.
+
+    The motor API forgets a command after 500 ms, so it is re-sent every RESEND seconds.
+    If this process dies mid-pulse, the motors ramp to zero on their own.
+    """
+    if not motion_lock.acquire(timeout=5):
+        raise RuntimeError("another pulse is still running")
+    try:
+        stop_event.clear()
+        target = {"left": left, "right": right, "arm": 0.0, "gripper": gripper}
+        set_command(f"{label} for {seconds:.2f}s")
+        start = time.monotonic()
+        end = start + seconds
+        while True:
+            motor("POST", "/drive", target)
+            remaining = end - time.monotonic()
+            if remaining <= 0 or stop_event.wait(min(RESEND, remaining)):
+                break
+        return round(min(seconds, time.monotonic() - start), 2)
+    finally:
+        try:
+            stop_tracks()
+        finally:
+            motion_lock.release()
+
+
 def drive_pulse(left, right, seconds):
     left, right = clamp_speed(left), clamp_speed(right)
     seconds = max(0.0, min(MAX_PULSE, float(seconds)))
     if (left == 0.0 and right == 0.0) or seconds == 0.0:
         stop_tracks()
         return {"left": 0.0, "right": 0.0, "seconds": 0.0}
-    if not motion_lock.acquire(timeout=5):
-        raise RuntimeError("another pulse is still running")
-    try:
-        stop_event.clear()
-        robot_cli("drive", f"{left:.2f}", f"{right:.2f}")
-        set_command(f"drive {left:.2f} {right:.2f} for {seconds:.2f}s")
-        stop_event.wait(seconds)  # /stop cuts this short
-    finally:
-        try:
-            stop_tracks()
-        finally:
-            motion_lock.release()
-    return {"left": left, "right": right, "seconds": seconds}
+    held = hold(left, right, 0.0, seconds, f"drive {left:.2f} {right:.2f}")
+    return {"left": left, "right": right, "seconds": held}
 
 
-def run_claw(cmd, name):
-    if not cmd:
-        raise PermissionError(f"{name} is not set on the Jetson")
-    res = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=CLAW_TIMEOUT)
-    set_command(f"{name}: exit {res.returncode}")
-    if res.returncode != 0:
-        raise RuntimeError(f"{name} exited {res.returncode}: {(res.stderr or res.stdout).strip()[:300]}")
-    return res.stdout.strip()[:300]
+def move_gripper(direction):
+    """direction +1 closes, -1 opens. Fixed time, because the API has no end-stop feedback."""
+    power = direction * max(0.0, min(1.0, GRIP_POWER))
+    held = hold(0.0, 0.0, power, GRIP_SECONDS, "close gripper" if direction > 0 else "open gripper")
+    return {"gripper": power, "seconds": held}
 
 
 # --- vision ----------------------------------------------------------------------------------
@@ -358,8 +401,8 @@ class Handler(BaseHTTPRequestHandler):
             if handler is None:
                 return self.send(404, {"error": f"no route {method} {path}"})
             return handler(self)
-        except PermissionError as exc:
-            return self.send(403, {"error": str(exc)})
+        except MotorError as exc:
+            return self.send(503, {"error": str(exc)})
         except (ValueError, TypeError, KeyError) as exc:
             return self.send(400, {"error": str(exc)})
         except subprocess.TimeoutExpired as exc:
@@ -415,19 +458,20 @@ def h_stop(req):
     req.send(200, {"ok": True})
 
 
+def h_health(req):
+    try:
+        req.send(200, {"motors": motor("GET", "/health"), "api": MOTOR_API})
+    except MotorError as exc:
+        req.send(503, {"error": str(exc), "api": MOTOR_API})
+
+
 def h_grab(req):
-    if not CLAW_CLOSE_CMD:
-        raise PermissionError("CLAW_CLOSE_CMD is not set on the Jetson")
-    stop_event.set()
-    with motion_lock:
-        stop_tracks()
-    out = run_claw(CLAW_CLOSE_CMD, "CLAW_CLOSE_CMD")
-    req.send(200, {"ok": True, "output": out})
+    stop_event.set()  # cut a running pulse short; hold() then waits for its lock
+    req.send(200, {"ok": True, **move_gripper(+1)})
 
 
 def h_open(req):
-    out = run_claw(CLAW_OPEN_CMD, "CLAW_OPEN_CMD")
-    req.send(200, {"ok": True, "output": out})
+    req.send(200, {"ok": True, **move_gripper(-1)})
 
 
 def h_floor(req):
@@ -466,6 +510,7 @@ ROUTES = {
     ("GET", "/look"): h_look,
     ("GET", "/eye.jpg"): h_eye,
     ("GET", "/status"): h_status,
+    ("GET", "/health"): h_health,
     ("POST", "/drive"): h_drive,
     ("POST", "/stop"): h_stop,
     ("POST", "/grab"): h_grab,
@@ -480,8 +525,12 @@ def main():
     load_floor()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     server.daemon_threads = True
-    claw = "set" if CLAW_CLOSE_CMD else "NOT SET (POST /grab will refuse)"
-    print(f"robot-drive on http://{HOST}:{PORT}  eye={EYE}  max speed {MAX_SPEED}  claw {claw}", flush=True)
+    try:
+        motors = motor("GET", "/health").get("status", "?")
+    except MotorError as exc:
+        motors = f"NOT READY ({exc})"
+    print(f"robot-drive on http://{HOST}:{PORT}  eye={EYE}  max speed {MAX_SPEED}", flush=True)
+    print(f"motor API {MOTOR_API}: {motors}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
