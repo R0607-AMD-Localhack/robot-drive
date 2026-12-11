@@ -173,3 +173,46 @@ async fn board_fault_stops_outputs_and_closes_command_admission() {
             .contains("simulated arm write failure")
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn camera_routes_return_only_fresh_frames_from_the_requested_sensor() {
+    use crate::camera::{Cameras, Side};
+    use axum::{
+        body::{Bytes, to_bytes},
+        http::header,
+    };
+
+    let cameras = Cameras::default();
+    let app = cameras.clone().routes();
+    let get = |side: &str| {
+        app.clone().oneshot(
+            Request::get(format!("/api/v1/camera/{side}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    assert_eq!(
+        get("left").await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(get("rear").await.unwrap().status(), StatusCode::NOT_FOUND);
+
+    cameras.publish(Side::Left, Bytes::from_static(b"first"));
+    cameras.publish(Side::Left, Bytes::from_static(b"latest"));
+    tokio::time::advance(Duration::from_millis(750)).await;
+    cameras.publish(Side::Right, Bytes::from_static(b"right"));
+    let left = get("left").await.unwrap();
+    assert_eq!(left.status(), StatusCode::OK);
+    assert_eq!(left.headers()[header::CONTENT_TYPE], "image/jpeg");
+    assert_eq!(left.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(left.headers()["x-frame-age-ms"], "750");
+    assert_eq!(to_bytes(left.into_body(), 32).await.unwrap(), "latest");
+    tokio::time::advance(Duration::from_millis(1500)).await;
+    assert_eq!(
+        get("left").await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let right = get("right").await.unwrap();
+    assert_eq!(right.status(), StatusCode::OK);
+    assert_eq!(to_bytes(right.into_body(), 32).await.unwrap(), "right");
+}

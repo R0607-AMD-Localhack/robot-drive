@@ -53,3 +53,33 @@ Malformed JSON returns 400, an unsupported content type returns 415, and missing
 ## First hardware check
 
 Lift the tracks and position the arm and gripper clear of their travel limits. Check health, then pulse one axis at a time at low power with the other three fields set to zero. Confirm the port and polarity against the table. Let one pulse expire, then repeat with an explicit stop. Keep the motor power cutoff within reach during this check.
+
+## Camera snapshots
+
+`GET /api/v1/camera/left` and `GET /api/v1/camera/right` return a single 640×360 JPEG. Each camera runs continuously and replaces its previous frame twice per second. Poll either endpoint at 1 Hz. The two images are sampled independently.
+
+The Jetson capture pipeline uses GStreamer and the same Argus CSI mapping as the demo (left sensor 0, right sensor 1, 1280×720 NV12 at 30 fps). It scales the image with `nvvidconv` and JPEG-encodes the selected frames. OpenCV/CUDA is useful for local image processing. MediaMTX is useful when clients need continuous video. The snapshot API can run directly against the cameras. [Demo capture code](https://github.com/mischa-robots/vision-demo/blob/f26c06c349ec55a0b59f64bf3858346b2c0f7f38/stereo-depth/calibration/stereo_web_capture.py) · [Demo streaming configuration](https://github.com/mischa-robots/vision-demo/blob/f26c06c349ec55a0b59f64bf3858346b2c0f7f38/mediamtx/mediamtx_demo.yml)
+
+On the Jetson, install the GStreamer headers used by the Rust bindings if needed, then build with both features. The CSI source requires the NVIDIA Argus and conversion plugins already used by the demo. Stop any demo publisher that has opened the same sensors before starting capture.
+
+```sh
+sudo apt install pkg-config libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+cargo run --locked --release --features pca9685,cameras -- --bind 0.0.0.0:8000
+```
+
+From the VLA machine, using the same `ROBOT` base URL as above:
+
+```sh
+curl --fail --show-error -D left.headers "$ROBOT/camera/left" -o left.jpg
+curl --fail --show-error "$ROBOT/camera/right" -o right.jpg
+```
+
+A 200 response has `Content-Type: image/jpeg`, `Cache-Control: no-store`, and `X-Frame-Age-Ms` giving elapsed time on the Jetson since the API received the JPEG. A frame aged two seconds or more, a warming or disconnected camera, or a build without the `cameras` feature yields 503 with a JSON error and `Retry-After: 1`. On 503, skip that observation. Each capture worker retries its own failed pipeline. The motor command lifetime remains 500 ms, so a client polling snapshots once per second should manage drive timing separately.
+
+To exercise both endpoints on Linux with GStreamer test patterns and simulated motors:
+
+```sh
+cargo run --locked --features cameras -- --simulate --camera-source test
+```
+
+The left image shows a moving ball and the right image shows color bars. To check the actual Jetson cameras with simulated motors, use the same command with `--camera-source csi`.

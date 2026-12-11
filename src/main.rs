@@ -1,4 +1,5 @@
 mod api;
+mod camera;
 mod controller;
 #[cfg(test)]
 mod tests;
@@ -18,6 +19,10 @@ use tokio::{
 struct Options {
     #[arg(long, default_value = "127.0.0.1:8000")]
     bind: SocketAddr,
+    /// Capture JPEGs from the Jetson CSI pair or GStreamer test patterns.
+    #[cfg(feature = "cameras")]
+    #[arg(long, value_enum, default_value = "csi")]
+    camera_source: camera::capture::Source,
     /// Run the ramp controllers with a no-op motor board.
     #[arg(long)]
     simulate: bool,
@@ -96,12 +101,17 @@ async fn main() -> io::Result<()> {
     let address = listener.local_addr()?;
     let robot = Controller::new(board(&options)?, options.factors.0).await?;
     eprintln!("Listening on {address} (simulation: {})", options.simulate);
-    let server = axum::serve(listener, router(robot.clone()));
+    let cameras = camera::Cameras::default();
+    #[cfg(feature = "cameras")]
+    let capture = camera::capture::Capture::start(cameras.clone(), options.camera_source);
+    let server = axum::serve(listener, router(robot.clone()).merge(cameras.routes()));
     let result = tokio::select! {
         result = server.into_future() => result,
         _ = interrupt.recv() => Ok(()),
         _ = terminate.recv() => Ok(()),
     };
     let cleanup = robot.shutdown().await;
+    #[cfg(feature = "cameras")]
+    capture.shutdown().await;
     result.and(cleanup)
 }

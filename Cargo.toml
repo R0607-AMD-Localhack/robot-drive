@@ -6,9 +6,12 @@ rust-version = "1.85"
 publish = false
 
 [features]
+cameras = ["dep:gstreamer", "dep:gstreamer-app"]
 pca9685 = ["robot-control/pca9685"]
 
 [dependencies]
+gstreamer = { version = "0.23", optional = true }
+gstreamer-app = { version = "0.23", optional = true }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 clap = { version = "4", features = ["derive"] }
 robot-control = "=0.1.11"
