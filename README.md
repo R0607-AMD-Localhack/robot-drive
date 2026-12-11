@@ -84,31 +84,54 @@ cargo run --locked --features cameras -- --simulate --camera-source test
 
 The left image shows a moving ball and the right image shows color bars. To check the actual Jetson cameras with simulated motors, use the same command with `--camera-source csi`.
 
-## Python capture server
+## Python cup server (`drive_server.py`)
 
-HTTP API for the tracked robot. This process runs on the Jetson, next to the `agentic-robot` daemon. It captures a frame, finds the cup with the OpenCV already installed on the robot, pulses the two tracks, stops, and closes the claw. It does not run a model.
+Robot driving API for the cup run. Runs on the Jetson, next to the [agentic-robot](https://github.com/mischa-robots/agentic-robot) daemon. The brain is [AMD-VLA](https://github.com/R0607-AMD-Localhack/AMD-VLA) on the laptop: it calls `/look`, asks a local vision model whether the crop is a cup, and posts short pulses to `/drive`.
 
-The daemon already serves a dashboard on port 8080. This server uses port 8081.
+The Jetson does not run a model, and the laptop never talks to I2C or sends a shell command.
+
+### Run
 
 ```bash
-# daemon first, on the Jetson
-agentic-robot daemon
-
-# then this API
-CLAW_CLOSE_CMD='the command Mischa already uses' python3 drive_server.py
+agentic-robot daemon            # cameras, motors, watchdog, dashboard on :8080
+CLAW_CLOSE_CMD='…' python3 drive_server.py   # this API on :8081
 ```
 
-`CLAW_CLOSE_CMD` is the existing claw close. If it is unset, `POST /grab` refuses. The laptop cannot send a shell command.
+Needs Python 3.7+ and the OpenCV Python bindings already on the Jetson (`python3 -c "import cv2"`). If they are missing: `sudo apt install python3-opencv`. Nothing else.
 
-| Call | Body | What it does |
+Open `http://<jetson>:8081/` for the stage page: the left eye with the box drawn, the laptop's log line, the cup / horizontal / distance fields, the last motor command, and a big STOP.
+
+### Endpoints
+
+| Method | Path | What it does |
 | --- | --- | --- |
-| `GET /frame` | | Stereo JPEG from `agentic-robot capture` |
-| `GET /look` | | Left eye with the box drawn, plus `box` and `crop` |
-| `POST /floor` | | Save this capture as the empty floor. Later looks drop those bright pixels |
-| `POST /drive` | `{"left": 0.6, "right": 0.6, "seconds": 0.6}` | Pulse, then `stop`. `seconds` is capped at 1 |
-| `POST /stop` | | `agentic-robot stop` |
-| `POST /grab` | | Runs `CLAW_CLOSE_CMD` |
+| GET | `/look` | Captures, keeps the left eye, finds the cup with OpenCV. Returns `box` `[x,y,w,h]` or `null`, `width`, `height`, `area`, `center`, `height_ratio`, `bottom`, `crop` (base64 JPEG for the model), `frame` (base64 eye with the box drawn). |
+| GET | `/frame` | The stereo JPEG as captured. |
+| GET | `/eye.jpg` | The last annotated eye. |
+| GET | `/status` | Last look, last command, last laptop log line. |
+| POST | `/drive` | `{"left", "right", "seconds"}`. Speeds under `DEAD_ZONE` (0.5) become stop, speeds are capped at `MAX_SPEED` (0.8), seconds at `MAX_PULSE` (1.0). Pulses, then always stops. |
+| POST | `/stop` | Stops the tracks and cuts a running pulse short. |
+| POST | `/grab` | Stops the tracks, then runs `CLAW_CLOSE_CMD` once. Refuses with 403 if it is not set. |
+| POST | `/open` | Runs `CLAW_OPEN_CMD` once. |
+| POST | `/floor` | On an empty lane: saves the eye's bright pixels so later looks ignore them. `DELETE /floor` forgets it. |
+| POST | `/log` | `{"text", "cup", "horizontal", "distance"}` from the laptop. Shown on the page and forwarded to `agentic-robot log`. |
 
-Speeds with absolute value under `0.5` are sent as stop. That matches the daemon dead zone on this robot. `AGENTIC_ROBOT` overrides the binary path. `ROBOT_DRIVE_PORT` overrides 8081. `FLOOR_JPEG` overrides the saved floor file, which defaults to `floor.jpg` next to this script. `GET /health` reports `"floor": true` after that file is loaded.
+### How the cup is found
 
-AMD-VLA on the laptop is the only client. It confirms the crop and decides the speeds.
+Left half of the 1280×480 stereo frame → HSV → keep bright, low-saturation pixels (`VAL_MIN` 170, `SAT_MAX` 60) → drop the top third (`TOP_CUT`) → drop saved floor highlights → open/close → largest contour. Under `MIN_AREA` (0.3% of the eye) there is no cup; over `MAX_AREA` (60%) it is glare. A 9 cm paper cup 1 m away is about 0.6% of the eye, so the cup is visible from the start line.
+
+### Settings
+
+| Env | Default | |
+| --- | --- | --- |
+| `PORT` / `HOST` | `8081` / `0.0.0.0` | |
+| `AGENTIC_ROBOT` | `agentic-robot` | Path to the CLI, e.g. `/home/jetson/agentic-robot/target/release/agentic-robot`. |
+| `EYE` | `left` | `right` keeps the other half. |
+| `CLAW_CLOSE_CMD` / `CLAW_OPEN_CMD` | empty | Shell commands that close/open the claw. Set only on the Jetson. |
+| `MAX_SPEED`, `DEAD_ZONE`, `MAX_PULSE` | `0.8`, `0.5`, `1.0` | |
+| `VAL_MIN`, `SAT_MAX`, `TOP_CUT`, `MIN_AREA`, `MAX_AREA` | `170`, `60`, `0.333`, `0.003`, `0.6` | Tune if the box grabs the wrong thing. |
+| `FLOOR_PATH`, `FLOOR_GROW` | `./floor_mask.png`, `15` | |
+
+### Safety
+
+Every pulse ends in `agentic-robot stop`. The daemon's 5 s watchdog still applies. Ctrl+C on the server stops the tracks. Keep the dashboard STOP on a screen and a hand on the hardware stop.
