@@ -56,7 +56,7 @@ Lift the tracks and position the arm and gripper clear of their travel limits. C
 
 ## Python capture server
 
-HTTP API for the tracked robot. This process runs on the Jetson, next to the `agentic-robot` daemon. It captures a frame, pulses the two tracks, stops, and closes the claw. It does not run a model.
+HTTP API for the tracked robot. This process runs on the Jetson, next to the `agentic-robot` daemon. It captures a frame, finds the cup with the OpenCV already installed on the robot, pulses the two tracks, stops, and closes the claw. It does not run a model.
 
 The daemon already serves a dashboard on port 8080. This server uses port 8081.
 
@@ -73,10 +73,11 @@ CLAW_CLOSE_CMD='the command Mischa already uses' python3 drive_server.py
 | Call | Body | What it does |
 | --- | --- | --- |
 | `GET /frame` | | Stereo JPEG from `agentic-robot capture` |
+| `GET /look` | | Left eye with the box drawn, plus `box` and `crop` |
 | `POST /drive` | `{"left": 0.6, "right": 0.6, "seconds": 0.6}` | Pulse, then `stop`. `seconds` is capped at 1 |
 | `POST /stop` | | `agentic-robot stop` |
 | `POST /grab` | | Runs `CLAW_CLOSE_CMD` |
 
 Speeds with absolute value under `0.5` are sent as stop. That matches the daemon dead zone on this robot. `AGENTIC_ROBOT` overrides the binary path. `ROBOT_DRIVE_PORT` overrides 8081.
 
-AMD-VLA on the laptop is the only client. It crops the left eye and decides the speeds.
+AMD-VLA on the laptop is the only client. It confirms the crop and decides the speeds.
