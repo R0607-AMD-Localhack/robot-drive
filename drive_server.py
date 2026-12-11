@@ -1,37 +1,36 @@
 #!/usr/bin/env python3
 """robot-drive: the body API for the cup run. Runs on the Jetson.
 
-The Jetson does not run a model. It captures the stereo frame through `agentic-robot capture`,
-keeps the left eye, and finds the bright low-saturation blob with OpenCV (the paper cup).
-The motors belong to the Rust robot-drive API (`cargo run --release --features pca9685`,
-127.0.0.1:8000). This server sends it short clamped pulses, re-sent every RESEND seconds
-because each Rust command lasts only 500 ms, and always ends with its /stop.
+The Jetson does not run a model. Everything physical belongs to the Rust robot-drive API
+(`cargo run --release --features pca9685,cameras`, port 8000): the four motors and the two
+CSI cameras. This server takes one camera's JPEG from it, finds the bright low-saturation
+blob with OpenCV (the paper cup), and sends it short clamped pulses. Pulses are re-sent
+every RESEND seconds because each Rust command lasts only 500 ms, and always end with /stop.
 
-    python3 drive_server.py            # listens on 0.0.0.0:8081, daemon dashboard stays on 8080
+    python3 drive_server.py            # listens on 0.0.0.0:8081
 
 Endpoints
     GET  /             one page: annotated eye, last status, STOP button
-    GET  /frame        the stereo JPEG as captured
-    GET  /look         JSON {box, width, height, crop, frame, area, ...} for the left eye
+    GET  /frame        the camera JPEG as the robot API serves it
+    GET  /look         JSON {box, width, height, crop, frame, area, ...} for the eye
     GET  /eye.jpg      the last annotated eye from /look
     GET  /status       JSON of the last look, command and laptop log line
-    GET  /health       the motor API's health, passed through
+    GET  /health       the robot API's motor health and the camera's frame age
     POST /drive        {"left", "right", "seconds"} one pulse, then stop
     POST /stop         stop all four motors (also cuts a running pulse short)
     POST /grab         stop the tracks, then close the gripper for GRIP_SECONDS
     POST /open         open the gripper for GRIP_SECONDS
     POST /floor        save the empty-lane eye; its bright pixels are ignored afterwards
     DELETE /floor      forget the saved floor
-    POST /log          {"text": "...", ...} the laptop's log line, shown here and on the daemon dashboard
+    POST /log          {"text": "...", ...} the laptop's log line, shown on the page
 
-The laptop only reaches this server. The motor API stays on localhost.
+/look and /floor only use a frame taken SETTLE seconds after the last stop, so the box is
+never measured on a picture from the middle of a pulse.
 """
 
 import base64
 import json
 import os
-import shlex
-import subprocess
 import sys
 import threading
 import time
@@ -54,9 +53,14 @@ def env_float(name, default):
 
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8081"))
-AGENTIC_ROBOT = shlex.split(os.environ.get("AGENTIC_ROBOT", "agentic-robot"))
-EYE = os.environ.get("EYE", "left").lower()  # which half of the stereo JPEG to keep
-MOTOR_API = os.environ.get("MOTOR_API", "http://127.0.0.1:8000/api/v1").rstrip("/")
+EYE = os.environ.get("EYE", "left").lower()  # which camera: left or right
+if EYE not in ("left", "right"):
+    sys.exit(f"EYE must be left or right, not {EYE!r}")
+ROBOT_API = (
+    os.environ.get("ROBOT_API") or os.environ.get("MOTOR_API") or "http://127.0.0.1:8000/api/v1"
+).rstrip("/")
+SETTLE = env_float("SETTLE", 0.3)  # seconds after a stop before a frame counts as still
+FRAME_WAIT = env_float("FRAME_WAIT", 3.0)  # give up on a fresh frame after this long
 
 DEAD_ZONE = env_float("DEAD_ZONE", 0.5)  # |speed| below this is stop: a slow stall burns a motor
 MAX_SPEED = env_float("MAX_SPEED", 0.8)
@@ -86,38 +90,7 @@ state = {
     "eye_jpg": None,  # last annotated eye
 }
 floor_mask = None
-
-
-# --- agentic-robot ---------------------------------------------------------------------------
-
-
-def robot_cli(*args, timeout=10):
-    cmd = AGENTIC_ROBOT + [str(a) for a in args]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    if res.returncode != 0:
-        raise RuntimeError(f"{' '.join(cmd)} failed: {(res.stderr or res.stdout).strip()[:300]}")
-    return res.stdout
-
-
-def capture():
-    """Return the stereo frame as a BGR image."""
-    out = robot_cli("capture", timeout=15)
-    lines = [line.strip() for line in out.splitlines() if line.strip()]
-    if not lines:
-        raise RuntimeError("agentic-robot capture printed no path")
-    path = lines[-1]
-    img = cv2.imread(path, cv2.IMREAD_COLOR)
-    if img is None:
-        raise RuntimeError(f"could not read frame {path}")
-    return img, path
-
-
-def eye_of(stereo):
-    h, w = stereo.shape[:2]
-    if w < 2 * h:  # already a single camera image
-        return stereo
-    half = w // 2
-    return stereo[:, half:] if EYE == "right" else stereo[:, :half]
+last_stop = 0.0  # time.time() of the last motor stop; frames before it may be blurred
 
 
 def set_command(text):
@@ -125,32 +98,73 @@ def set_command(text):
         state["command"] = {"text": text, "time": time.time()}
 
 
-# --- motor API (Rust robot-drive) ------------------------------------------------------------
+# --- robot API (Rust robot-drive: motors and cameras) ----------------------------------------
 
 
-class MotorError(RuntimeError):
-    """The motor API refused a command or could not be reached. Reported as 503."""
+class RobotError(RuntimeError):
+    """The robot API refused a request, had no frame, or could not be reached. Reported as 503."""
+
+
+def robot(method, path, payload=None, timeout=3):
+    """Call the Rust robot API. Returns (body bytes, headers); raises RobotError on non-2xx."""
+    data = None if payload is None else json.dumps(payload).encode()
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(ROBOT_API + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            return res.read(), res.headers
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode(errors="replace")[:300]
+        raise RobotError(f"robot API {method} {path}: HTTP {exc.code} {detail}") from exc
+    except (urllib.error.URLError, OSError) as exc:
+        raise RobotError(f"robot API unreachable at {ROBOT_API}: {getattr(exc, 'reason', exc)}") from exc
 
 
 def motor(method, path, payload=None, timeout=3):
-    """Call the Rust motor API. Returns its JSON; raises RuntimeError on any non-2xx answer."""
-    data = None if payload is None else json.dumps(payload).encode()
-    headers = {"Content-Type": "application/json"} if data is not None else {}
-    req = urllib.request.Request(MOTOR_API + path, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as res:
-            return json.loads(res.read() or b"{}")
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace")[:300]
-        raise MotorError(f"motor API {method} {path}: HTTP {exc.code} {detail}") from exc
-    except (urllib.error.URLError, OSError) as exc:
-        raise MotorError(f"motor API unreachable at {MOTOR_API}: {getattr(exc, 'reason', exc)}") from exc
+    body, _ = robot(method, path, payload, timeout)
+    return json.loads(body or b"{}")
 
 
 def stop_tracks():
     """Smooth stop on all four axes."""
+    global last_stop
     motor("POST", "/stop")
+    last_stop = time.time()
     set_command("stop")
+
+
+def camera_jpeg():
+    """The newest JPEG from the robot API camera and its age in ms. 503 while the camera warms up."""
+    jpg, headers = robot("GET", f"/camera/{EYE}", timeout=3)
+    try:
+        age_ms = int(headers.get("X-Frame-Age-Ms", "0"))
+    except ValueError:
+        age_ms = 0
+    return jpg, age_ms
+
+
+def capture(still=True):
+    """Return (BGR image, JPEG bytes, age ms) from the camera.
+
+    With still=True, wait for a frame taken SETTLE seconds after the last stop. The camera
+    replaces its frame twice a second, so the newest frame can still be from mid-pulse.
+    """
+    not_before = last_stop + SETTLE if still else 0.0
+    deadline = time.monotonic() + FRAME_WAIT
+    while True:
+        try:
+            jpg, age_ms = camera_jpeg()
+            if time.time() - age_ms / 1000.0 >= not_before:
+                img = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+                if img is None:
+                    raise RobotError("could not decode the camera JPEG")
+                return img, jpg, age_ms
+            why = f"newest {EYE} frame is from before the last stop ({age_ms} ms old)"
+        except RobotError as exc:
+            why = str(exc)
+        if time.monotonic() >= deadline:
+            raise RobotError(f"no usable {EYE} frame after {FRAME_WAIT:.1f}s: {why}")
+        time.sleep(0.1)
 
 
 def clamp_speed(v):
@@ -302,8 +316,7 @@ def b64(data):
 
 
 def look():
-    stereo, path = capture()
-    eye = eye_of(stereo)
+    eye, _, age_ms = capture(still=True)
     h, w = eye.shape[:2]
     box, ratio, _ = find_cup(eye)
     eye_jpg = jpeg(annotate(eye, box, ratio))
@@ -313,7 +326,8 @@ def look():
         "height": h,
         "area": round(ratio, 4),
         "floor": floor_mask is not None,
-        "source": path,
+        "source": f"camera/{EYE}",
+        "frame_age_ms": age_ms,
         "time": time.time(),
     }
     if box:
@@ -401,12 +415,10 @@ class Handler(BaseHTTPRequestHandler):
             if handler is None:
                 return self.send(404, {"error": f"no route {method} {path}"})
             return handler(self)
-        except MotorError as exc:
+        except RobotError as exc:
             return self.send(503, {"error": str(exc)})
         except (ValueError, TypeError, KeyError) as exc:
             return self.send(400, {"error": str(exc)})
-        except subprocess.TimeoutExpired as exc:
-            return self.send(504, {"error": f"timed out: {exc}"})
         except Exception as exc:  # noqa: BLE001 - report every failure to the caller
             return self.send(500, {"error": str(exc)})
 
@@ -425,8 +437,8 @@ def h_page(req):
 
 
 def h_frame(req):
-    stereo, _ = capture()
-    req.send(200, jpeg(stereo, 90), "image/jpeg")
+    _, jpg, _ = capture(still=False)
+    req.send(200, jpg, "image/jpeg")
 
 
 def h_look(req):
@@ -460,9 +472,16 @@ def h_stop(req):
 
 def h_health(req):
     try:
-        req.send(200, {"motors": motor("GET", "/health"), "api": MOTOR_API})
-    except MotorError as exc:
-        req.send(503, {"error": str(exc), "api": MOTOR_API})
+        motors = motor("GET", "/health")
+    except RobotError as exc:
+        return req.send(503, {"error": str(exc), "api": ROBOT_API})
+    try:
+        _, age_ms = camera_jpeg()
+        camera = {"eye": EYE, "frame_age_ms": age_ms}
+    except RobotError as exc:
+        camera = {"eye": EYE, "error": str(exc)}
+    code = 200 if "error" not in camera else 503
+    req.send(code, {"motors": motors, "camera": camera, "api": ROBOT_API})
 
 
 def h_grab(req):
@@ -475,8 +494,8 @@ def h_open(req):
 
 
 def h_floor(req):
-    stereo, _ = capture()
-    pixels = save_floor(eye_of(stereo))
+    eye, _, _ = capture(still=True)
+    pixels = save_floor(eye)
     req.send(200, {"ok": True, "ignored_pixels": pixels, "path": FLOOR_PATH})
 
 
@@ -496,11 +515,6 @@ def h_log(req):
     with state_lock:
         state["log"] = entry
     print(f"laptop: {text}", flush=True)
-    if text:
-        try:
-            robot_cli("log", text, timeout=5)  # also shows on the daemon dashboard (8080)
-        except Exception:  # noqa: BLE001 - the dashboard log is best effort
-            pass
     req.send(200, {"ok": True})
 
 
@@ -527,10 +541,14 @@ def main():
     server.daemon_threads = True
     try:
         motors = motor("GET", "/health").get("status", "?")
-    except MotorError as exc:
+    except RobotError as exc:
         motors = f"NOT READY ({exc})"
+    try:
+        camera = f"frame {camera_jpeg()[1]} ms old"
+    except RobotError as exc:
+        camera = f"NOT READY ({exc})"
     print(f"robot-drive on http://{HOST}:{PORT}  eye={EYE}  max speed {MAX_SPEED}", flush=True)
-    print(f"motor API {MOTOR_API}: {motors}", flush=True)
+    print(f"robot API {ROBOT_API}: motors {motors}, {EYE} camera {camera}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

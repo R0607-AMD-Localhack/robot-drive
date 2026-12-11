@@ -86,22 +86,18 @@ The left image shows a moving ball and the right image shows color bars. To chec
 
 ## Python cup server (`drive_server.py`)
 
-Camera and cup API for the cup run. Runs on the Jetson, next to the [agentic-robot](https://github.com/mischa-robots/agentic-robot) daemon (cameras only) and the Rust motor API above (all four motors). The brain is [AMD-VLA](https://github.com/R0607-AMD-Localhack/AMD-VLA) on the laptop: it calls `/look`, asks a local vision model whether the crop is a cup, and posts short pulses to `/drive`.
+Cup API for the cup run. Runs on the Jetson, next to the Rust robot API above, which owns all four motors and both cameras. The brain is [AMD-VLA](https://github.com/R0607-AMD-Localhack/AMD-VLA) on the laptop: it calls `/look`, asks a local vision model whether the crop is a cup, and posts short pulses to `/drive`.
 
-The Jetson does not run a model. The laptop only reaches port 8081: the motor API stays on `127.0.0.1:8000`, and this server clamps every pulse before it forwards it.
+The Jetson does not run a model. The laptop only needs port 8081: this server takes the camera JPEG from the robot API, finds the cup, and clamps every pulse before it forwards it. The `agentic-robot` daemon is not used, and must not run, because it would open the same CSI sensors and the motor board.
 
 ### Run
 
-Only one process may own the PCA9685, so build the daemon without its motors and give them to the Rust API.
-
 ```bash
-# agentic-robot, built with: cargo build --release --features camera
-agentic-robot daemon                                    # cameras, dashboard on :8080
-cargo run --locked --release --features pca9685         # motors on 127.0.0.1:8000
-python3 drive_server.py                                 # this API on :8081
+cargo run --locked --release --features pca9685,cameras   # motors and cameras on :8000
+python3 drive_server.py                                   # this API on :8081
 ```
 
-`GET /health` on 8081 passes through the motor API's health, and the server prints it at start.
+`GET /health` on 8081 reports the robot API's motor health and the camera's frame age, and the server prints both at start. Keep the robot API on `127.0.0.1:8000` if nothing else needs it, or add `--bind 0.0.0.0:8000` for clients that poll the cameras directly.
 
 Needs Python 3.7+ and the OpenCV Python bindings already on the Jetson (`python3 -c "import cv2"`). If they are missing: `sudo apt install python3-opencv`. Nothing else.
 
@@ -111,30 +107,30 @@ Open `http://<jetson>:8081/` for the stage page: the left eye with the box drawn
 
 | Method | Path | What it does |
 | --- | --- | --- |
-| GET | `/look` | Captures, keeps the left eye, finds the cup with OpenCV. Returns `box` `[x,y,w,h]` or `null`, `width`, `height`, `area`, `center`, `height_ratio`, `bottom`, `crop` (base64 JPEG for the model), `frame` (base64 eye with the box drawn). |
-| GET | `/frame` | The stereo JPEG as captured. |
+| GET | `/look` | Takes the `EYE` camera's JPEG from the robot API, waiting for one taken `SETTLE` seconds after the last stop, and finds the cup with OpenCV. Returns `box` `[x,y,w,h]` or `null`, `width`, `height`, `area`, `frame_age_ms`, `center`, `height_ratio`, `bottom`, `crop` (base64 JPEG for the model), `frame` (base64 eye with the box drawn). |
+| GET | `/frame` | The newest `EYE` camera JPEG, as the robot API serves it. |
 | GET | `/eye.jpg` | The last annotated eye. |
 | GET | `/status` | Last look, last command, last laptop log line. |
-| GET | `/health` | The motor API's `/api/v1/health`, or 503 if it cannot be reached. |
+| GET | `/health` | The robot API's motor health and the camera's frame age. 503 if either is not ready. |
 | POST | `/drive` | `{"left", "right", "seconds"}`. Speeds under `DEAD_ZONE` (0.5) become stop, speeds are capped at `MAX_SPEED` (0.8), seconds at `MAX_PULSE` (1.0). Re-sends the target to the motor API every `RESEND` (0.1 s), because each motor command lasts 500 ms, then always stops. Returns the seconds actually driven. |
 | POST | `/stop` | Smooth stop on all four motors. Cuts a running pulse short. |
 | POST | `/grab` | Cuts a running pulse short, then closes the gripper (M3, positive power) at `GRIP_POWER` for `GRIP_SECONDS`, then stops. |
 | POST | `/open` | Opens the gripper the same way, with negative power. |
 | POST | `/floor` | On an empty lane: saves the eye's bright pixels so later looks ignore them. `DELETE /floor` forgets it. |
-| POST | `/log` | `{"text", "cup", "horizontal", "distance"}` from the laptop. Shown on the page and forwarded to `agentic-robot log`. |
+| POST | `/log` | `{"text", "cup", "horizontal", "distance"}` from the laptop. Shown on the page. |
 
 ### How the cup is found
 
-Left half of the 1280×480 stereo frame → HSV → keep bright, low-saturation pixels (`VAL_MIN` 170, `SAT_MAX` 60) → drop the top third (`TOP_CUT`) → drop saved floor highlights → open/close → largest contour. Under `MIN_AREA` (0.3% of the eye) there is no cup; over `MAX_AREA` (60%) it is glare. A 9 cm paper cup 1 m away is about 0.6% of the eye, so the cup is visible from the start line.
+The 640×360 `EYE` camera JPEG → HSV → keep bright, low-saturation pixels (`VAL_MIN` 170, `SAT_MAX` 60) → drop the top third (`TOP_CUT`) → drop saved floor highlights → open/close → largest contour. Under `MIN_AREA` (0.3% of the eye) there is no cup; over `MAX_AREA` (60%) it is glare. A 9 cm paper cup 1 m away is about 0.6% of the eye, so the cup is visible from the start line.
 
 ### Settings
 
 | Env | Default | |
 | --- | --- | --- |
 | `PORT` / `HOST` | `8081` / `0.0.0.0` | |
-| `AGENTIC_ROBOT` | `agentic-robot` | Path to the CLI, e.g. `/home/jetson/agentic-robot/target/release/agentic-robot`. |
-| `EYE` | `left` | `right` keeps the other half. |
-| `MOTOR_API` | `http://127.0.0.1:8000/api/v1` | The Rust motor API. |
+| `EYE` | `left` | Which camera: `left` or `right`. |
+| `ROBOT_API` | `http://127.0.0.1:8000/api/v1` | The Rust robot API, for motors and cameras. `MOTOR_API` is still read as a fallback. |
+| `SETTLE`, `FRAME_WAIT` | `0.3`, `3.0` | A look only uses a frame taken `SETTLE` s after the last stop, and gives up with 503 after `FRAME_WAIT` s. The camera replaces its frame twice a second, so a look after a pulse takes up to about 0.8 s. |
 | `RESEND` | `0.1` | Seconds between repeats of a held motor target. Keep it well under 0.5. |
 | `GRIP_POWER`, `GRIP_SECONDS` | `0.6`, `1.2` | The API has no end-stop feedback, so the gripper runs for a fixed time. Tune on the robot. |
 | `MAX_SPEED`, `DEAD_ZONE`, `MAX_PULSE` | `0.8`, `0.5`, `1.0` | |
@@ -143,34 +139,33 @@ Left half of the 1280×480 stereo frame → HSV → keep bright, low-saturation 
 
 ### Safety
 
-Every pulse ends in a motor API `/stop`. If this server or the laptop dies mid-pulse, the motor API ramps to zero within 500 ms on its own. Motor API errors return 503. Ctrl+C on the server stops all four motors. Keep the dashboard STOP on a screen and a hand on the hardware stop.
+Every pulse ends in a motor API `/stop`. If this server or the laptop dies mid-pulse, the motor API ramps to zero within 500 ms on its own. Robot API errors, motor or camera, return 503. Ctrl+C on the server stops all four motors. Keep the stage page STOP on a screen and a hand on the hardware stop.
 
 ## Real robot test
 
-Run the stages in order. Each one checks one layer, so a failure points at that layer: motor board, Rust API, the 8081 server, vision, then the model loop.
+Run the stages in order. Each one checks one layer, so a failure points at that layer: motors and cameras in the Rust API, the 8081 server, vision, then the model loop.
 
 ### 0. Set up the Jetson (once)
 
 ```bash
-cd ~/agentic-robot && git pull && cargo build --release --features camera   # cameras only, no motors
-cd ~/robot-drive  && git pull && cargo build --locked --release --features pca9685
-python3 -c "import cv2, numpy; print(cv2.__version__)"                    # if this fails: sudo apt install python3-opencv
-ls -l /dev/i2c-1                                                          # your user needs read/write access
+sudo apt install pkg-config libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+cd ~/robot-drive && git pull && cargo build --locked --release --features pca9685,cameras
+python3 -c "import cv2, numpy; print(cv2.__version__)"     # if this fails: sudo apt install python3-opencv
+ls -l /dev/i2c-1                                           # your user needs read/write access
 ```
 
-If the daemon is already running as a `hardware` build, stop it first, or it will hold the motor board.
+Stop the `agentic-robot` daemon and any camera demo first. Either one holds the CSI sensors or the motor board.
 
-### 1. Start the three processes
+### 1. Start the two processes
 
-Use three terminals or tmux panes.
+Use two terminals or tmux panes.
 
 ```bash
-~/agentic-robot/target/release/agentic-robot daemon           # :8080
-~/robot-drive/target/release/robot-drive                      # 127.0.0.1:8000, motors
-cd ~/robot-drive && python3 drive_server.py                   # :8081
+~/robot-drive/target/release/robot-drive --bind 0.0.0.0:8000   # motors and cameras
+cd ~/robot-drive && python3 drive_server.py                    # :8081
 ```
 
-The last one should print `motor API http://127.0.0.1:8000/api/v1: ready`.
+The second one should print `motors ready, left camera frame … ms old`. If the camera says `NOT READY`, give it a few seconds to warm up and check `curl $R/health` again.
 
 ### 2. Motors, with the tracks lifted (on the Jetson)
 
@@ -201,7 +196,7 @@ Tune the claw here. Restart `drive_server.py` with, for example, `GRIP_SECONDS=0
 
 ### 4. Camera and cup detection
 
-1. Open `http://<jetson-ip>:8081/` for the stage page.
+1. From the laptop, check the raw camera: `curl -o left.jpg http://<jetson-ip>:8000/api/v1/camera/left`. Then open `http://<jetson-ip>:8081/` for the stage page.
 2. On an empty lane, run `curl -X POST $R/floor`.
 3. Put the cup about 1 m away, run `curl $R/look | head -c 300`, and check the green box on the page. If the box lands on the wrong thing, adjust `VAL_MIN`, `SAT_MAX` or `TOP_CUT`.
 
