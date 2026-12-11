@@ -121,7 +121,7 @@ Open `http://<jetson>:8081/` for the stage page: the left eye with the box drawn
 
 ### How the cup is found
 
-The 640×360 `EYE` camera JPEG → HSV → keep bright, low-saturation pixels (`VAL_MIN` 170, `SAT_MAX` 60) → drop the top third (`TOP_CUT`) → drop saved floor highlights → open/close → largest contour. Under `MIN_AREA` (0.3% of the eye) there is no cup; over `MAX_AREA` (60%) it is glare. A 9 cm paper cup 1 m away is about 0.6% of the eye, so the cup is visible from the start line.
+The 640×360 `EYE` camera JPEG → HSV → keep bright, low-saturation pixels (`VAL_MIN` 140, `SAT_MAX` 75) → drop the top half (`TOP_CUT`) → drop saved floor highlights → open/close → largest contour. Under `MIN_AREA` (0.3% of the eye) there is no cup; over `MAX_AREA` (60%) it is glare. A 9 cm paper cup 1 m away is about 0.6% of the eye, so the cup is visible from the start line.
 
 ### Settings
 
@@ -134,7 +134,7 @@ The 640×360 `EYE` camera JPEG → HSV → keep bright, low-saturation pixels (`
 | `RESEND` | `0.1` | Seconds between repeats of a held motor target. Keep it well under 0.5. |
 | `GRIP_POWER`, `GRIP_SECONDS` | `0.6`, `1.2` | The API has no end-stop feedback, so the gripper runs for a fixed time. Tune on the robot. |
 | `MAX_SPEED`, `DEAD_ZONE`, `MAX_PULSE` | `0.8`, `0.5`, `1.0` | |
-| `VAL_MIN`, `SAT_MAX`, `TOP_CUT`, `MIN_AREA`, `MAX_AREA` | `170`, `60`, `0.333`, `0.003`, `0.6` | Tune if the box grabs the wrong thing. |
+| `VAL_MIN`, `SAT_MAX`, `TOP_CUT`, `MIN_AREA`, `MAX_AREA` | `140`, `75`, `0.5`, `0.003`, `0.6` | Tuned on the real robot in the hall: these boxed the cup under both cool and warm white balance, and a cup at the claw in its own shadow. With the old 170 and 60 the box went to bright walls and laptop screens. If the cup sits 1 m away on the floor, check that `TOP_CUT` does not cut its top. |
 | `FLOOR_PATH`, `FLOOR_GROW` | `./floor_mask.png`, `15` | |
 
 ### Safety

@@ -70,9 +70,9 @@ RESEND = env_float("RESEND", 0.1)  # seconds between repeats; each motor API com
 GRIP_POWER = env_float("GRIP_POWER", 0.6)  # positive gripper power closes (M3)
 GRIP_SECONDS = env_float("GRIP_SECONDS", 1.2)  # no end-stop feedback: close for a fixed time
 
-SAT_MAX = int(env_float("SAT_MAX", 60))  # cup = low saturation ...
-VAL_MIN = int(env_float("VAL_MIN", 170))  # ... and bright
-TOP_CUT = env_float("TOP_CUT", 1 / 3)  # drop the top of the eye: ceiling, laptops, people
+SAT_MAX = int(env_float("SAT_MAX", 75))  # cup = low saturation (warm hall light reads ~65) ...
+VAL_MIN = int(env_float("VAL_MIN", 140))  # ... and bright (a cup at the claw is in its own shadow, ~155)
+TOP_CUT = env_float("TOP_CUT", 0.5)  # drop the top of the eye: walls, ceiling, laptops, people
 MIN_AREA = env_float("MIN_AREA", 0.003)  # below 0.3% of the eye: no cup (a 9 cm cup at 1 m is ~0.6%)
 MAX_AREA = env_float("MAX_AREA", 0.6)  # bigger than this: glare or a wall, not a cup
 CROP_PAD = env_float("CROP_PAD", 0.15)
