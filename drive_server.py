@@ -5,6 +5,7 @@ OpenCV on the robot finds the cup box. The laptop only confirms the crop.
 
 GET  /frame                         stereo JPEG
 GET  /look                          left eye, box, and crop
+POST /floor                         save this look as the empty floor
 POST /drive  {left, right, seconds} pulse, then stop
 POST /stop
 POST /grab                          runs CLAW_CLOSE_CMD
@@ -27,6 +28,8 @@ LOCK = threading.Lock()
 HSV_LO = (0, 0, 170)
 HSV_HI = (180, 60, 255)
 MIN_AREA = 0.02
+FLOOR_PATH = Path(os.environ.get("FLOOR_JPEG", Path(__file__).with_name("floor.jpg")))
+FLOOR_MASK = None
 
 
 def run(args, timeout=20):
@@ -64,12 +67,58 @@ def left_eye(image):
     return image
 
 
-def find_box(eye):
+def decode_eye(jpeg):
+    import cv2
+    import numpy as np
+
+    image = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        raise RuntimeError("frame was not a jpeg")
+    return left_eye(image)
+
+
+def bright_mask(eye):
     import cv2
 
     hsv = cv2.cvtColor(eye, cv2.COLOR_BGR2HSV)
     mask = cv2.inRange(hsv, HSV_LO, HSV_HI)
     mask[: eye.shape[0] // 3, :] = 0
+    return mask
+
+
+def drop_floor(mask, floor):
+    if floor is None or floor.shape != mask.shape:
+        return mask
+    mask[floor > 0] = 0
+    return mask
+
+
+def load_floor():
+    global FLOOR_MASK
+    if not FLOOR_PATH.is_file():
+        FLOOR_MASK = None
+        return
+    FLOOR_MASK = bright_mask(decode_eye(FLOOR_PATH.read_bytes()))
+
+
+def save_floor():
+    global FLOOR_MASK
+    with LOCK:
+        jpeg = capture_bytes()
+    mask = bright_mask(decode_eye(jpeg))
+    FLOOR_PATH.write_bytes(jpeg)
+    FLOOR_MASK = mask
+    return {
+        "saved": True,
+        "path": str(FLOOR_PATH),
+        "bright": int((mask > 0).sum()),
+    }
+
+
+def find_box(eye):
+    import cv2
+
+    mask = drop_floor(bright_mask(eye), FLOOR_MASK)
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
         return None
@@ -100,12 +149,8 @@ def encode_jpeg(image):
 
 def detect(jpeg):
     import cv2
-    import numpy as np
 
-    image = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
-    if image is None:
-        raise RuntimeError("frame was not a jpeg")
-    eye = left_eye(image)
+    eye = decode_eye(jpeg)
     box = find_box(eye)
     view = eye.copy()
     crop = None
@@ -173,7 +218,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, detect(jpeg))
                 return
             if path in ("/", "/health"):
-                self._json(200, {"ok": True})
+                self._json(200, {"ok": True, "floor": FLOOR_MASK is not None})
                 return
             self._json(404, {"error": "not found"})
         except Exception as exc:
@@ -182,6 +227,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = self.path.split("?", 1)[0]
         try:
+            if path == "/floor":
+                self._json(200, save_floor())
+                return
             if path == "/drive":
                 body = self._read_json()
                 left, right, seconds = pulse(
@@ -224,6 +272,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    load_floor()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"robot-drive on http://{HOST}:{PORT}", flush=True)
     server.serve_forever()

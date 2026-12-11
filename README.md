@@ -104,10 +104,11 @@ CLAW_CLOSE_CMD='the command Mischa already uses' python3 drive_server.py
 | --- | --- | --- |
 | `GET /frame` | | Stereo JPEG from `agentic-robot capture` |
 | `GET /look` | | Left eye with the box drawn, plus `box` and `crop` |
+| `POST /floor` | | Save this capture as the empty floor. Later looks drop those bright pixels |
 | `POST /drive` | `{"left": 0.6, "right": 0.6, "seconds": 0.6}` | Pulse, then `stop`. `seconds` is capped at 1 |
 | `POST /stop` | | `agentic-robot stop` |
 | `POST /grab` | | Runs `CLAW_CLOSE_CMD` |
 
-Speeds with absolute value under `0.5` are sent as stop. That matches the daemon dead zone on this robot. `AGENTIC_ROBOT` overrides the binary path. `ROBOT_DRIVE_PORT` overrides 8081.
+Speeds with absolute value under `0.5` are sent as stop. That matches the daemon dead zone on this robot. `AGENTIC_ROBOT` overrides the binary path. `ROBOT_DRIVE_PORT` overrides 8081. `FLOOR_JPEG` overrides the saved floor file, which defaults to `floor.jpg` next to this script. `GET /health` reports `"floor": true` after that file is loaded.
 
 AMD-VLA on the laptop is the only client. It confirms the crop and decides the speeds.
